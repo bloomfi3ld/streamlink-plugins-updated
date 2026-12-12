@@ -89,7 +89,7 @@ CH_HEADERS = {
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
 }
-LANG = "es-ES,es;q=0.9,en;q=0.8"   # the site the plugin talks to is es.stripchat.com
+LANG = "es-ES,es;q=0.9,en;q=0.8"   # the site answers in Spanish (it redirects `www.` to `es.`)
 
 # What Chrome sends for a top-level navigation (room page) and for an XHR
 # (API), and what it sends for a cross-site fetch of a CDN playlist/segment.
@@ -135,6 +135,52 @@ HOST_PREFIXES = tuple(
     for kind in ("edge-hls", "media-hls")
     for tld in (".com", ".org", ".net", ".media", ".live", ".dev", "1.com")
 )
+
+# ---------------------------------------------------------------------------
+# Supported sites. Stripchat is served from several domains that share the
+# same API, the same room pages and the same CDN (`*.doppiocdn.*`): the site
+# itself (`stripchat.com`) and its mirrors (`topcams.tv`, `superchat.live`,
+# `strip.chat`, `girls.chat`). Every subdomain is accepted (`www.`, `es.`, and
+# any depth such as `a.b.stripchat.com`) and normalized internally to the
+# canonical `www.<domain>` host:
+#
+# - The site 301-redirects `www.<domain>/<path>` to `stripchat.com` and then
+#   302-redirects to `es.<domain>` (the language subdomain of the
+#   `Accept-Language` header). The API answers on both `www.` and the apex.
+#   `www.` is kept as the canonical name on purpose (it is the one that
+#   always exists for every supported domain); the redirects cost one hop and
+#   change nothing (verified: page, `/api/front/users/user-ids/<user>` and
+#   `/api/front/v2/models/<id>/cam` return the same payload on every domain).
+# - The mirrors serve their own API, so their own host is used for it.
+# ---------------------------------------------------------------------------
+SITE_DOMAIN = "www.stripchat.com"
+MIRROR_DOMAINS = ("topcams.tv", "superchat.live", "strip.chat", "girls.chat")
+SUPPORTED_DOMAINS = ("stripchat.com",) + MIRROR_DOMAINS
+# Room routes: `/<user>` and `/model/<user>` (which redirects to
+# `/<user>/profile`). `/profile/<user>` does not exist (404) and the other
+# site sections are not rooms, so they are excluded from the matcher.
+_RESERVED_PATHS = (
+    "profile", "model", "api", "login", "register", "signup", "models", "tags",
+    "search", "blog", "support", "terms", "privacy", "about", "dmca", "pricing",
+)
+# Wildcard host: any number of leading labels before the base domain, so
+# `stripchat.com`, `www.stripchat.com`, `es.stripchat.com`, `m.stripchat.com`,
+# `de.topcams.tv` and multi-level hosts such as `a.b.stripchat.com` or
+# `a.b.c.girls.chat` all match. The matcher does not require the host to
+# resolve: Streamlink never connects to it, `Stripchat.site` maps it to the
+# canonical `https://www.<domain>` (and `_domain_of` returns `None` for any
+# other host, so foreign domains are not accepted).
+_SITE_RE = r"(?:[a-z0-9-]+\.)*(?:" + "|".join(
+    re.escape(d) for d in SUPPORTED_DOMAINS) + r")"
+
+
+def _domain_of(host):
+    """Supported base domain of `host` (`es.topcams.tv` -> `topcams.tv`), or `None`."""
+    host = (host or "").lower().split(":", 1)[0]
+    for domain in SUPPORTED_DOMAINS:
+        if host == domain or host.endswith("." + domain):
+            return domain
+    return None
 
 # ===========================================================================
 # Embedded Mouflon v2 decoder (formerly `mouflon_py.py`)
@@ -280,7 +326,7 @@ def decode_manifest(text, ks=None):
 # CDN adapter + plugin
 # ===========================================================================
 
-_UA_HDR = {"Referer": "https://es.stripchat.com/", "User-Agent": UA, **CH_HEADERS}
+_UA_HDR = {"Referer": f"https://{SITE_DOMAIN}/", "User-Agent": UA, **CH_HEADERS}
 
 
 class _CdnClient:
@@ -306,7 +352,6 @@ class _CdnClient:
 # parts over HTTP/1.1 as well; only the LL-HLS low latency is given up.
 # ---------------------------------------------------------------------------
 
-SITE = "https://es.stripchat.com"
 _STATE_RE = re.compile(r"window\.__PRELOADED_STATE__\s*=\s*")
 _STATUS_TEXT = {
     "public": "broadcasting publicly but the cam isn't available",
@@ -408,10 +453,14 @@ class _MouflonAdapter(HTTPAdapter):
                 sep = "&" if "?" in final else "?"
                 final = f"{final}{sep}_HLS_msn={msn}&_HLS_part={part}"
 
-        # Minimal headers (streamlink's include things the CDN rejects)
+        # Minimal headers (streamlink's include things the CDN rejects). The
+        # Referer/Origin are the canonical page of the room (whatever the
+        # domain the user opened, `es.`/apex/mirror are normalized), which is
+        # what the browser sends; the CDN accepts any of the supported
+        # domains (verified: the master answers the same with each one).
         headers = {
-            "Referer": self._plugin.url,
-            "Origin": "https://stripchat.com",
+            "Referer": f"{self._plugin.site}/{self._plugin.match['username']}",
+            "Origin": self._plugin.site,
             "User-Agent": UA,
             **_CDN_HEADERS,
         }
@@ -471,8 +520,24 @@ class _MouflonAdapter(HTTPAdapter):
         return response
 
 
-@pluginmatcher(re.compile(r"https?://(\w+\.)?stripchat\.com/(?P<username>[a-zA-Z0-9_-]+)"))
+@pluginmatcher(re.compile(
+    rf"https?://{_SITE_RE}/(?:model/)?"
+    rf"(?!(?:{'|'.join(_RESERVED_PATHS)})(?:[/?#]|$))"
+    rf"(?P<username>[a-zA-Z0-9_-]+)",
+    re.IGNORECASE,
+))
 class Stripchat(Plugin):
+
+    @property
+    def site(self):
+        """Canonical origin of the domain in the URL (`https://www.<domain>`).
+
+        `es.` (the language subdomain the site redirects to), the bare apex and
+        any other subdomain are normalized to `www.`; a mirror keeps its own
+        domain, since its API answers there too.
+        """
+        domain = _domain_of(urlsplit(self.url).netloc) or _domain_of(SITE_DOMAIN)
+        return f"https://www.{domain}"
 
     def rewrite_m3u8(self, text, adapter=None, base=None):
         """Decrypts the names and converts the LL-HLS manifest into a playlist of parts.
@@ -671,16 +736,17 @@ class Stripchat(Plugin):
            `viewCam` holds the same fields.
         """
         hdr = {"User-Agent": UA, **_XHR_HEADERS}
+        site = self.site
         try:
-            res = self.session.http.get(f"{SITE}/api/front/users/user-ids/{username}",
-                                        headers={**hdr, "Referer": f"{SITE}/{username}"},
+            res = self.session.http.get(f"{site}/api/front/users/user-ids/{username}",
+                                        headers={**hdr, "Referer": f"{site}/{username}"},
                                         acceptable_status=(404,))
             if res.status_code == 404:
                 return {"status": "missing", "online": False, "stream": None}
             uid = res.json().get("id")
             if isinstance(uid, int):
-                res = self.session.http.get(f"{SITE}/api/front/v2/models/{uid}/cam",
-                                            headers={**hdr, "Referer": f"{SITE}/"})
+                res = self.session.http.get(f"{site}/api/front/v2/models/{uid}/cam",
+                                            headers={**hdr, "Referer": f"{site}/"})
                 data = self.session.http.json(res, schema=_cam_schema)
                 cam = data["cam"] if isinstance(data["cam"], dict) else {}
                 user = data["user"]["user"]
@@ -691,7 +757,7 @@ class Stripchat(Plugin):
         except Exception as err:  # noqa: BLE001
             log.debug("cam API failed: %s", err)
         try:
-            htm = self.session.http.get(f"{SITE}/{username}", headers={"User-Agent": UA, **_NAV_HEADERS}).text
+            htm = self.session.http.get(f"{site}/{username}", headers={"User-Agent": UA, **_NAV_HEADERS}).text
             m = _STATE_RE.search(htm)
             state = json.JSONDecoder().raw_decode(htm, m.end())[0]
             base = (state.get("viewCamBase") or {}).get("model") or {}
@@ -733,9 +799,10 @@ class Stripchat(Plugin):
 
         host = "edge-hls.doppiocdn.media"
         master_url = f"https://{host}/hls/{sid}/master/{sid}_auto.m3u8"
+        page_url = f"{self.site}/{username}"
         try:
             master0 = self.session.http.get(master_url,
-                                            headers={"Referer": self.url, "User-Agent": UA, **_CDN_HEADERS}).text
+                                            headers={"Referer": page_url, "User-Agent": UA, **_CDN_HEADERS}).text
         except Exception as err:  # noqa: BLE001
             log.error("Could not fetch the master: %s", err)
             return
@@ -756,7 +823,7 @@ class Stripchat(Plugin):
             signed = self._sign(master_url, key)
             try:
                 mtext = self.session.http.get(signed,
-                                              headers={"Referer": self.url, "User-Agent": UA, **_CDN_HEADERS}).text
+                                              headers={"Referer": page_url, "User-Agent": UA, **_CDN_HEADERS}).text
             except Exception as err:  # noqa: BLE001
                 log.debug("Master with key %s failed: %s", key[:6], err)
                 continue
